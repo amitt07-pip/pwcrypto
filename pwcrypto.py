@@ -250,12 +250,45 @@ def initialize_db_pool():
             dsn=DATABASE_URL
         )
         print("✅ Database connection pool initialized (2-10 connections)")
+        _run_migrations()
     except Exception as e:
         print(f"❌ Failed to initialize database pool: {e}")
         db_pool = None
 
+def _run_migrations():
+    """Add any missing columns to existing tables."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE active_deals ADD COLUMN IF NOT EXISTS amount_remaining NUMERIC")
+        cur.execute("ALTER TABLE active_deals ADD COLUMN IF NOT EXISTS total_released NUMERIC DEFAULT 0")
+        conn.commit()
+        cur.close()
+        print("✅ Database migrations checked")
+    except Exception as e:
+        print(f"⚠️ Migration check (non-fatal): {e}")
+        try:
+            if conn:
+                conn.rollback()
+        except Exception:
+            pass
+    finally:
+        if conn:
+            return_db_connection(conn)
+
+def _is_conn_alive(conn):
+    """Check if a database connection is still usable."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.close()
+        return True
+    except Exception:
+        return False
+
 def get_db_connection():
-    """Get a database connection from the pool."""
+    """Get a database connection from the pool, with health validation."""
     global db_pool
     
     if db_pool is None:
@@ -263,7 +296,18 @@ def get_db_connection():
     
     if db_pool:
         try:
-            return db_pool.getconn()
+            conn = db_pool.getconn()
+            if _is_conn_alive(conn):
+                return conn
+            # Connection is dead; discard it and create a fresh one
+            try:
+                db_pool.putconn(conn, close=True)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return psycopg2.connect(DATABASE_URL)
         except Exception as e:
             print(f"⚠️ Error getting connection from pool: {e}")
             return psycopg2.connect(DATABASE_URL)
@@ -320,7 +364,9 @@ def load_active_deals_from_db():
                 'escrow_admin_name': row['escrow_admin_name'],
                 'escrow_admin_id': row['escrow_admin_id'],
                 'source_message_id': row['source_message_id'],
-                'created_at': row['created_at'].isoformat() if row['created_at'] else None
+                'created_at': row['created_at'].isoformat() if row['created_at'] else None,
+                'amount_remaining': float(row['amount_remaining']) if row.get('amount_remaining') else None,
+                'total_released': float(row['total_released']) if row.get('total_released') else 0
             }
         
         cur.close()
@@ -344,8 +390,8 @@ def save_active_deal_to_db(trade_id, deal_data):
                 trade_id, buyer, buyer_id, seller, seller_id,
                 deal_amount, received_amount, fee_percent, fee_amount, release_amount,
                 escrow_admin, escrow_admin_name, escrow_admin_id,
-                source_message_id, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                source_message_id, created_at, amount_remaining, total_released
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (trade_id) DO UPDATE SET
                 buyer = EXCLUDED.buyer,
                 buyer_id = EXCLUDED.buyer_id,
@@ -357,6 +403,8 @@ def save_active_deal_to_db(trade_id, deal_data):
                 fee_amount = EXCLUDED.fee_amount,
                 release_amount = EXCLUDED.release_amount,
                 source_message_id = EXCLUDED.source_message_id,
+                amount_remaining = EXCLUDED.amount_remaining,
+                total_released = EXCLUDED.total_released,
                 updated_at = CURRENT_TIMESTAMP
         """, (
             trade_id,
@@ -373,7 +421,9 @@ def save_active_deal_to_db(trade_id, deal_data):
             deal_data['escrow_admin_name'],
             deal_data['escrow_admin_id'],
             deal_data.get('source_message_id'),
-            deal_data['created_at']
+            deal_data['created_at'],
+            deal_data.get('amount_remaining'),
+            deal_data.get('total_released', 0)
         ))
         
         conn.commit()
@@ -449,75 +499,94 @@ def save_deal_to_history_db(deal_data):
         if conn:
             return_db_connection(conn)
 
+def _execute_move_deal_to_history(conn, trade_id, deal_data):
+    """Execute the SQL transaction to move a deal from active to history."""
+    cur = conn.cursor()
+
+    escrow_admin_id = deal_data.get('escrow_admin_id')
+    if escrow_admin_id and isinstance(escrow_admin_id, str):
+        try:
+            escrow_admin_id = int(escrow_admin_id)
+        except (ValueError, TypeError):
+            escrow_admin_id = None
+
+    cur.execute("""
+        INSERT INTO deal_history (
+            trade_id, buyer, buyer_id, seller, seller_id,
+            deal_amount, received_amount, fee_amount, release_amount,
+            escrow_admin, escrow_admin_id, escrow_admin_name,
+            status, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (trade_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            release_amount = EXCLUDED.release_amount,
+            fee_amount = EXCLUDED.fee_amount
+    """, (
+        deal_data['trade_id'],
+        deal_data['buyer'],
+        deal_data.get('buyer_id'),
+        deal_data['seller'],
+        deal_data.get('seller_id'),
+        deal_data['deal_amount'],
+        deal_data.get('received_amount'),
+        deal_data.get('fee_amount'),
+        deal_data.get('release_amount'),
+        deal_data['escrow_admin'],
+        escrow_admin_id,
+        deal_data.get('escrow_admin_name'),
+        deal_data['status'],
+        deal_data.get('created_at')
+    ))
+
+    cur.execute("DELETE FROM active_deals WHERE trade_id = %s", (trade_id,))
+    conn.commit()
+    cur.close()
+
 def move_deal_to_history_db(trade_id, deal_data):
     """
     Move a deal from active to history in a single transaction.
-    This prevents data loss if either operation fails.
+    Retries once with a fresh connection on failure.
     Returns True if successful, False otherwise.
     """
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        
-        # Convert escrow_admin_id to integer (it's bigint in database)
-        escrow_admin_id = deal_data.get('escrow_admin_id')
-        if escrow_admin_id and isinstance(escrow_admin_id, str):
-            try:
-                escrow_admin_id = int(escrow_admin_id)
-            except (ValueError, TypeError):
-                escrow_admin_id = None
-        
-        # Start transaction (autocommit is off by default)
-        # 1. Insert into history
-        cur.execute("""
-            INSERT INTO deal_history (
-                trade_id, buyer, buyer_id, seller, seller_id,
-                deal_amount, received_amount, fee_amount, release_amount,
-                escrow_admin, escrow_admin_id, escrow_admin_name,
-                status, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            deal_data['trade_id'],
-            deal_data['buyer'],
-            deal_data.get('buyer_id'),
-            deal_data['seller'],
-            deal_data.get('seller_id'),
-            deal_data['deal_amount'],
-            deal_data.get('received_amount'),
-            deal_data.get('fee_amount'),
-            deal_data.get('release_amount'),
-            deal_data['escrow_admin'],
-            escrow_admin_id,
-            deal_data.get('escrow_admin_name'),
-            deal_data['status'],
-            deal_data.get('created_at')
-        ))
-        
-        # 2. Delete from active deals
-        cur.execute("DELETE FROM active_deals WHERE trade_id = %s", (trade_id,))
-        
-        # Commit transaction (both operations succeed or both fail)
-        conn.commit()
-        cur.close()
-        
-        print(f"✅ Successfully moved deal {trade_id} to history (status: {deal_data['status']})")
-        return True
-        
-    except Exception as e:
-        import traceback
-        print(f"❌ Error moving deal to history: {e}")
-        print(f"❌ Traceback: {traceback.format_exc()}")
-        print(f"❌ Deal data being inserted: {deal_data}")
+    import traceback
+    last_error = None
+
+    for attempt in range(2):
+        conn = None
         try:
+            if attempt == 0:
+                conn = get_db_connection()
+            else:
+                # Second attempt: bypass pool, open a brand-new connection
+                conn = psycopg2.connect(DATABASE_URL)
+
+            _execute_move_deal_to_history(conn, trade_id, deal_data)
+            print(f"✅ Successfully moved deal {trade_id} to history (status: {deal_data['status']})")
+            return True
+
+        except Exception as e:
+            last_error = e
+            print(f"❌ Attempt {attempt+1} - Error moving deal to history: {e}")
+            print(f"❌ Traceback: {traceback.format_exc()}")
+            if attempt == 0:
+                print(f"❌ Deal data being inserted: {deal_data}")
+            try:
+                if conn:
+                    conn.rollback()
+            except Exception:
+                pass
+        finally:
             if conn:
-                conn.rollback()
-        except:
-            pass
-        return False
-    finally:
-        if conn:
-            return_db_connection(conn)
+                if attempt == 0:
+                    return_db_connection(conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    print(f"❌ All attempts failed for deal {trade_id}: {last_error}")
+    return False
 
 def fetch_user_lifetime_stats(user_id, username_lower):
     """
